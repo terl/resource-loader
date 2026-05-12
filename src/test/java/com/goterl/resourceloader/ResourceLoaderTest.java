@@ -122,6 +122,26 @@ public class ResourceLoaderTest {
         assertThat(file.exists()).isTrue();
     }
 
+    @DataProvider(name = "fastPathTestData")
+    public static Object[][] fastPathTestData() {
+        return new Object[][] {
+                {"test1.txt"},
+                {"/test1.txt"}
+        };
+    }
+
+    @Test(dataProvider = "fastPathTestData")
+    public void copyToTempDirectoryFastPathExtractsClasspathResource(String relativePath) throws IOException, URISyntaxException {
+        ResourceLoader loader = new ResourceLoader();
+        File file = loader.copyToTempDirectory(relativePath, ResourceLoaderTest.class);
+
+        assertThat(file).isNotNull();
+        assertThat(file.exists()).isTrue();
+        assertThat(file.isFile()).isTrue();
+        assertThat(file.getName()).isEqualTo("test1.txt");
+        assertThat(file.length()).isGreaterThan(0);
+    }
+
     private static boolean delete(String path) {
         File filePath = new File(path);
         String[] list = filePath.list();
