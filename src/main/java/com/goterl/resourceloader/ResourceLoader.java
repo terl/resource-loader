@@ -63,6 +63,22 @@ public class ResourceLoader {
      * @throws URISyntaxException If cannot find the resource file.
      */
     public File copyToTempDirectory(String relativePath, Class outsideClass) throws IOException, URISyntaxException {
+        // Fast path: when the resource is a single file reachable through
+        // the standard ClassLoader API we can read it in O(1) without
+        // unpacking the host JAR. Unpacking the whole JAR (legacy path
+        // below) is O(N) in the total entry count of that JAR and on a fat
+        // / Spring Boot uberjar (~100k entries, several hundred MB) it adds
+        // 10-20 seconds of pure I/O to startup. The legacy path is
+        // preserved as a fallback for:
+        //   - directory resources (handled via copyDirectory in the legacy
+        //     path; we explicitly skip them here),
+        //   - nested-jar layouts where getResource returns null
+        //     (e.g. Spring Boot loader's BOOT-INF/lib/<inner>.jar!/...).
+        File fastPathResult = tryFastPath(relativePath, outsideClass);
+        if (fastPathResult != null) {
+            return fastPathResult;
+        }
+
         // Create a "main" temporary directory in which
         // everything can be thrown in.
         File mainTempDir = createMainTempDirectory();
@@ -86,6 +102,70 @@ public class ResourceLoader {
         // If not then get the file/directory
         // straight from the file system
         return getFileFromFileSystem(relativePath, mainTempDir);
+    }
+
+    /**
+     * Attempts to satisfy the resource request via the standard
+     * {@link ClassLoader#getResource} / {@link ClassLoader#getResourceAsStream}
+     * APIs, which are O(1) in the resource directory. Returns the extracted
+     * file on success, or {@code null} when the resource is a directory, is
+     * not reachable through the classloader, or otherwise needs the legacy
+     * JAR-extraction path.
+     */
+    private File tryFastPath(String relativePath, Class outsideClass) throws IOException {
+        if (relativePath == null || relativePath.endsWith("/")) {
+            return null;
+        }
+        String classpathName = relativePath.startsWith("/")
+                ? relativePath.substring(1)
+                : relativePath;
+        if (classpathName.isEmpty()) {
+            return null;
+        }
+        ClassLoader cl = (outsideClass != null)
+                ? outsideClass.getClassLoader()
+                : Thread.currentThread().getContextClassLoader();
+        if (cl == null) {
+            cl = ClassLoader.getSystemClassLoader();
+        }
+        if (cl == null) {
+            return null;
+        }
+        URL resource = cl.getResource(classpathName);
+        if (resource == null) {
+            return null;
+        }
+        // Skip the fast path when the resource is a directory: directory
+        // entries on most classloaders yield a synthetic listing stream
+        // which is not a file we can sensibly copy.
+        String urlString = resource.toString();
+        if (urlString.endsWith("/")) {
+            return null;
+        }
+        String protocol = resource.getProtocol();
+        if ("file".equals(protocol)) {
+            try {
+                if (new File(resource.toURI()).isDirectory()) {
+                    return null;
+                }
+            } catch (URISyntaxException e) {
+                return null;
+            }
+        }
+        try (InputStream is = resource.openStream()) {
+            if (is == null) {
+                return null;
+            }
+            File fastTempDir = createMainTempDirectory();
+            fastTempDir.mkdirs();
+            int slash = classpathName.lastIndexOf('/');
+            String filename = (slash >= 0)
+                    ? classpathName.substring(slash + 1)
+                    : classpathName;
+            File out = new File(fastTempDir, filename);
+            Files.copy(is, out.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            return out;
+        }
     }
 
     public File extractFromWithinAJarFile(URL jarPath, File mainTempDir, String relativePath)
